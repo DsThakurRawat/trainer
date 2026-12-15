@@ -70,7 +70,7 @@ mv /tmp/flux-view.sh ${viewbase}/flux-view.sh
 
 # Variables we can use again
 cfg="${configroot}/etc/flux/config"
-command="$@"
+command="$*"
 
 # Copy mounted curve to expected location
 curvepath=/mnt/flux/config/etc/curve/curve.cert
@@ -126,7 +126,7 @@ if [ "$(hostname)" = "${mainHost}" ]; then
     flags="%s  "
     echo "Flags for flux are ${flags}"
     echo "🌀 flux start  -o --config ${cfg} ${brokerOptions} flux submit ${flags} --quiet --watch ${command}"
-	flux start  -o --config ${cfg} ${brokerOptions} flux run ${flags} ${command}
+	flux start  -o --config ${cfg} ${brokerOptions} flux run ${flags} "$@"
     exit_status=$?
   fi
 

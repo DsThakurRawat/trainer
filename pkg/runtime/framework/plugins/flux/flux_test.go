@@ -514,7 +514,7 @@ func TestGetOriginalCommand(t *testing.T) {
 		name     string
 		trainJob *trainer.TrainJob
 		info     *runtime.Info
-		want     string
+		want     []string
 	}{
 		{
 			name: "full command and args",
@@ -524,25 +524,25 @@ func TestGetOriginalCommand(t *testing.T) {
 					Obj()).
 				Obj(),
 			info: &runtime.Info{},
-			want: "python train.py --epochs 10",
+			want: []string{"python", "train.py", "--epochs", "10"},
 		},
 		{
-			name: "command and args with extra spaces",
+			name: "an argument keeps its own spaces",
 			trainJob: utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test").
 				Trainer(utiltesting.MakeTrainJobTrainerWrapper().
-					Container("image", []string{"  python  "}, []string{" script.py "}, nil).
+					Container("image", []string{"python"}, []string{"--prompt", "hello world"}, nil).
 					Obj()).
 				Obj(),
 			info: &runtime.Info{},
-			want: "python    script.py",
+			want: []string{"python", "--prompt", "hello world"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := getOriginalCommand(tc.trainJob, tc.info)
-			if got != tc.want {
-				t.Errorf("getOriginalCommand() = %q; want %q", got, tc.want)
+			if diff := gocmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("getOriginalCommand() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -565,7 +565,7 @@ func TestOptionalTrainerFields(t *testing.T) {
 	}{
 		"trainer is not set": {
 			podSetCount:  3,
-			wantCommand:  []string{"/bin/bash", "/etc/flux-config/entrypoint.sh", "python train.py"},
+			wantCommand:  []string{"/bin/bash", "/etc/flux-config/entrypoint.sh", "python", "train.py"},
 			wantFlags:    "-N 3 -n 3",
 			wantHostlist: "test-job-node-0-[0-2]",
 		},
@@ -817,7 +817,7 @@ func TestEntrypointReturnsCommandStatus(t *testing.T) {
 				t.Fatalf("Failed to write harness: %v", err)
 			}
 
-			cmd := exec.Command(bashPath, harnessPath)
+			cmd := exec.Command(bashPath, append([]string{harnessPath}, "python", "train.py")...)
 			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
 			out, err := cmd.CombinedOutput()
 			exitErr, ok := err.(*exec.ExitError)
@@ -828,5 +828,93 @@ func TestEntrypointReturnsCommandStatus(t *testing.T) {
 				t.Errorf("Expected the script to return status %d, got %d. Output:\n%s", tc.wantStatus, code, out)
 			}
 		})
+	}
+}
+
+// TestEntrypointPreservesCommandArguments checks that the entrypoint hands the
+// training command to flux as the arguments it received. Joining the command into
+// a single string and expanding it unquoted splits arguments that contain spaces
+// and expands glob characters against the working directory.
+func TestEntrypointPreservesCommandArguments(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatalf("failed to find bash in PATH: %v. This can be ignored if running locally. Do not ignore in CI.", err)
+	}
+
+	want := []string{"python", "train.py", "--prompt", "hello world", "--glob", "*"}
+
+	_, ctx := ktesting.NewTestContext(t)
+	cli := utiltesting.NewClientBuilder().Build()
+	p, err := New(ctx, cli, nil, nil)
+	if err != nil {
+		t.Fatalf("Failed to initialize Flux plugin: %v", err)
+	}
+
+	trainJob := utiltesting.MakeTrainJobWrapper(metav1.NamespaceDefault, "test-job").
+		Trainer(utiltesting.MakeTrainJobTrainerWrapper().
+			Container("image", want, nil, nil).
+			Obj()).
+		Obj()
+	info := &runtime.Info{
+		RuntimePolicy: runtime.RuntimePolicy{
+			MLPolicySource: &trainer.MLPolicySource{
+				Flux: &trainer.FluxMLPolicySource{NumProcPerNode: ptr.To(int32(1))},
+			},
+		},
+	}
+	script := p.(*Flux).generateFluxEntrypoint(trainJob, info, 1)
+
+	const branchMarker = "# Start flux with the original entrypoint"
+	branch := script[strings.Index(script, branchMarker):]
+
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("Failed to create stub bin dir: %v", err)
+	}
+	argvPath := filepath.Join(dir, "argv.txt")
+	mainHost := "test-job-node-0-0"
+	stubs := map[string]string{
+		"hostname": "#!/bin/bash\necho " + mainHost + "\n",
+		"flux":     "#!/bin/bash\nprintf '%s\\n' \"$@\" > " + argvPath + "\nexit 0\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatalf("Failed to write %s stub: %v", name, err)
+		}
+	}
+
+	harness := strings.Join([]string{
+		"#!/bin/bash",
+		"viewbase=" + dir,
+		"cfg=" + dir + "/config",
+		"configroot=" + dir + "/config",
+		`brokerOptions=""`,
+		`command="$*"`,
+		`mainHost="` + mainHost + `"`,
+		branch,
+	}, "\n")
+	harnessPath := filepath.Join(dir, "harness.sh")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o755); err != nil {
+		t.Fatalf("Failed to write harness: %v", err)
+	}
+
+	cmd := exec.Command(bashPath, append([]string{harnessPath}, want...)...)
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Expected the script to succeed, got err=%v output:\n%s", err, out)
+	}
+
+	raw, err := os.ReadFile(argvPath)
+	if err != nil {
+		t.Fatalf("flux stub did not run: %v", err)
+	}
+	argv := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(argv) < len(want) {
+		t.Fatalf("flux received %d arguments, fewer than the %d command arguments. argv:\n%v", len(argv), len(want), argv)
+	}
+	got := argv[len(argv)-len(want):]
+	if diff := gocmp.Diff(want, got); diff != "" {
+		t.Errorf("flux received different command arguments (-want +got):\n%s\nfull argv: %v", diff, argv)
 	}
 }

@@ -147,7 +147,7 @@ func (f *Flux) EnforceMLPolicy(info *runtime.Info, trainJob *trainer.TrainJob) e
 	if trainJob.Spec.Trainer == nil {
 		trainJob.Spec.Trainer = &trainer.Trainer{}
 	}
-	trainJob.Spec.Trainer.Command = []string{"/bin/bash", "/etc/flux-config/entrypoint.sh", originalCmd}
+	trainJob.Spec.Trainer.Command = append([]string{"/bin/bash", "/etc/flux-config/entrypoint.sh"}, originalCmd...)
 	trainJob.Spec.Trainer.Args = nil
 
 	// Define the Init Container. This has a spack view with flux pre-built, and we add to an emptyDir
@@ -376,7 +376,7 @@ func generateBrokerConfig(
 }
 
 // getOriginalCommand derives the original Kubeflow command we need to wrap / handoff to Flux
-func getOriginalCommand(trainJob *trainer.TrainJob, info *runtime.Info) string {
+func getOriginalCommand(trainJob *trainer.TrainJob, info *runtime.Info) []string {
 	var command []string
 	var args []string
 
@@ -396,9 +396,13 @@ func getOriginalCommand(trainJob *trainer.TrainJob, info *runtime.Info) string {
 		}
 	}
 
-	// Combine into a single string for the shell script
-	fullCommand := strings.Join(append(command, args...), " ")
-	return strings.TrimSpace(fullCommand)
+	// Keep the command as separate arguments. Joining them into one string makes
+	// the entrypoint split them again on spaces, which loses any argument that
+	// contains a space and expands glob characters against the working directory.
+	fullCommand := make([]string, 0, len(command)+len(args))
+	fullCommand = append(fullCommand, command...)
+	fullCommand = append(fullCommand, args...)
+	return fullCommand
 }
 
 // getNumNodes returns the node count for the Flux job. The trainer PodSet already carries
