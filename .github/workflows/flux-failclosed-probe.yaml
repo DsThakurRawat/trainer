@@ -111,60 +111,96 @@ jobs:
                   value: ubuntu:22.04
           EOF
 
-          wait_for_pod() {
+          # Dumps everything known about the namespace: pod status, container
+          # exit codes, logs including the previous container, the marker in the
+          # flux-install emptyDir, the TrainJob and JobSet status, and events.
+          dump() {
             ns="$1"
-            for _ in $(seq 1 120); do
-              pod=$(kubectl get pods -n "${ns}" --sort-by=.metadata.name -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-              if [ -n "${pod}" ]; then echo "${pod}"; return 0; fi
-              sleep 5
+            echo "--- pods"
+            kubectl get pods -n "${ns}" -o wide 2>&1 || true
+            for pod in $(kubectl get pods -n "${ns}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              echo "--- pod ${pod} phase: $(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.phase}' 2>&1)"
+              echo "--- ${pod} container statuses"
+              kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.containerStatuses[*]}{.name}{" restartCount="}{.restartCount}{" state="}{.state}{" lastState="}{.lastState}{"\n"}{end}' 2>&1 || true
+              echo
+              echo "--- ${pod} init container statuses"
+              kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" state="}{.state}{" lastState="}{.lastState}{"\n"}{end}' 2>&1 || true
+              echo
+              for c in flux-installer node; do
+                echo "--- ${pod} log ${c} (current)"
+                kubectl logs "${pod}" -n "${ns}" -c "${c}" --tail=120 2>&1 || true
+                echo "--- ${pod} log ${c} (previous)"
+                kubectl logs "${pod}" -n "${ns}" -c "${c}" --previous --tail=120 2>&1 || true
+              done
+              uid=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+              if [ -n "${uid}" ]; then
+                echo "--- flux-operator-complete.txt for ${pod}"
+                if docker exec kind-control-plane test -f "/var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/flux-operator-complete.txt"; then
+                  echo "marker: present"
+                else
+                  echo "marker: absent"
+                fi
+                echo "--- flux-install emptyDir for ${pod}"
+                docker exec kind-control-plane sh -c "ls -la /var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/ 2>&1 || true"
+                echo "--- /opt/software inside the flux-install view, ${pod}"
+                docker exec kind-control-plane sh -c "ls -la /var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/software 2>&1 || true"
+              fi
             done
-            return 1
+            echo "--- TrainJob"
+            kubectl get trainjob -n "${ns}" -o yaml 2>&1 | tail -80 || true
+            echo "--- JobSet"
+            kubectl get jobset -n "${ns}" -o yaml 2>&1 | tail -60 || true
+            echo "--- jobs"
+            kubectl get jobs -n "${ns}" -o wide 2>&1 || true
+            echo "--- events"
+            kubectl get events -n "${ns}" --sort-by=.lastTimestamp 2>&1 | tail -40 || true
           }
 
-          wait_for_terminal() {
-            pod="$1"; ns="$2"
-            for _ in $(seq 1 180); do
-              phase=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.phase}' 2>/dev/null || echo Unknown)
-              case "${phase}" in
-                Succeeded|Failed) echo "${phase}"; return 0 ;;
-              esac
-              sleep 5
-            done
-            echo "timeout:$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.phase}' 2>/dev/null || echo unknown)"
-            return 0
-          }
-
+          # Waits for the job to finish, but grabs the pod's exit code and logs as
+          # soon as the node container terminates or restarts, before the Job
+          # deletes the pod and takes that evidence with it.
           capture() {
             case_name="$1"; ns="$2"
             echo "########## CASE ${case_name}"
-            pod=$(wait_for_pod "${ns}") || { echo "no pod appeared in ${ns}"; return 0; }
-            echo "pod: ${pod}"
-            phase=$(wait_for_terminal "${pod}" "${ns}")
-            echo "phase: ${phase}"
-            uid=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.metadata.uid}')
-            echo "uid: ${uid}"
-            echo "--- container statuses"
-            kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.containerStatuses[*]}{.name}{" restartCount="}{.restartCount}{" state="}{.state}{" lastState="}{.lastState}{"\n"}{end}'
-            echo
-            echo "--- init container statuses"
-            kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" state="}{.state}{"\n"}{end}'
-            echo
-            echo "--- flux-operator-complete.txt in the flux-install emptyDir"
-            if docker exec kind-control-plane test -f "/var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/flux-operator-complete.txt"; then
-              echo "marker: present"
-            else
-              echo "marker: absent"
+            job=""
+            for _ in $(seq 1 60); do
+              job=$(kubectl get jobs -n "${ns}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+              if [ -n "${job}" ]; then break; fi
+              sleep 5
+            done
+            echo "job: ${job:-none}"
+            if [ -z "${job}" ]; then
+              echo "no job appeared in ${ns}"
+              dump "${ns}"
+              echo "########## END CASE ${case_name}"
+              return 0
             fi
-            echo "--- contents of the flux-install emptyDir"
-            docker exec kind-control-plane sh -c "ls -la /var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/ 2>&1 || true"
-            echo "--- node container logs (tail)"
-            kubectl logs "${pod}" -n "${ns}" -c node --tail=60 2>&1 || true
-            echo "--- init container logs (tail)"
-            kubectl logs "${pod}" -n "${ns}" -c flux-installer --tail=30 2>&1 || true
-            echo "--- TrainJob status"
-            kubectl get trainjob -n "${ns}" -o yaml 2>&1 | tail -60 || true
-            kubectl get pods -n "${ns}" -o wide || true
-            kubectl get jobs,jobsets -n "${ns}" 2>&1 || true
+
+            captured=0
+            for i in $(seq 1 120); do
+              cond=$(kubectl get job "${job}" -n "${ns}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}' 2>/dev/null || true)
+              pod=$(kubectl get pods -n "${ns}" -l "job-name=${job}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+              echo "poll ${i}: job [${cond:-none}] pod [${pod:-none}]"
+              if [ -n "${pod}" ]; then
+                restarts=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.containerStatuses[?(@.name=="node")].restartCount}' 2>/dev/null || true)
+                state=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.containerStatuses[?(@.name=="node")].state}' 2>/dev/null || true)
+                echo "poll ${i}: node restarts=${restarts:-0} state=${state:-none}"
+                if { [ -n "${restarts}" ] && [ "${restarts}" != "0" ]; } || echo "${state}" | grep -q terminated; then
+                  echo "node container has terminated or restarted, capturing now"
+                  dump "${ns}"
+                  captured=1
+                  break
+                fi
+              fi
+              case "${cond}" in
+                *Failed=True*|*Complete=True*) echo "job reached a terminal condition"; break ;;
+              esac
+              sleep 5
+            done
+
+            if [ "${captured}" != "1" ]; then
+              dump "${ns}"
+            fi
             echo "########## END CASE ${case_name}"
           }
 
@@ -178,12 +214,15 @@ jobs:
 
           echo "=== summary ==="
           kubectl get pods -A | grep flux || true
+          kubectl get trainjobs -A || true
+          kubectl get jobsets -A || true
+          kubectl get jobs -A || true
 
       - name: Controller logs and events
         if: always()
         run: |
-          kubectl logs -n kubeflow-system -l app.kubernetes.io/name=trainer --tail=200 2>&1 || true
-          kubectl get events -A --sort-by=.lastTimestamp 2>&1 | tail -60 || true
+          kubectl logs -n kubeflow-system -l app.kubernetes.io/name=trainer --tail=300 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp 2>&1 | tail -80 || true
           df -h / || true
 
       - name: Upload the captured output
