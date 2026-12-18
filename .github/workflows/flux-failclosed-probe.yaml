@@ -1,0 +1,195 @@
+# Throwaway probe for kubeflow/trainer#4705. Not for merge, not attached to any PR.
+# Runs a real kind cluster on a GitHub-hosted runner and checks what the Flux
+# entrypoint does at pod level in two cases: the healthy path, and a view image
+# that ships no /opt/software, which leaves /mnt/flux without a software
+# directory and is the fail-closed case this PR adds.
+name: Flux fail-closed probe
+
+on:
+  push:
+    branches:
+      - ci/flux-e2e-probe
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Flux entrypoint probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      K8S_VERSION: 1.32.3
+    steps:
+      - name: Check out the probe branch
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Show the environment
+        run: |
+          set -x
+          uname -a
+          docker version
+          df -h /
+          free -g
+
+      - name: Create the kind cluster
+        run: |
+          set -x
+          make kind K8S_VERSION="${K8S_VERSION}"
+          ./bin/kind version
+          ./bin/kind create cluster --name kind --image "kindest/node:v${K8S_VERSION}" --wait 300s
+          kubectl cluster-info
+          kubectl get nodes -o wide
+
+      - name: Build and load the controller image
+        run: |
+          set -x
+          IMG=ghcr.io/kubeflow/trainer/trainer-controller-manager:test
+          docker build -f cmd/trainer-controller-manager/Dockerfile -t "${IMG}" .
+          ./bin/kind load docker-image "${IMG}" --name kind
+
+      - name: Install the control plane and the Flux runtime
+        run: |
+          set -x
+          mkdir -p artifacts/e2e/manifests
+          cat > artifacts/e2e/manifests/kustomization.yaml <<'EOF'
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+          - ../../../manifests/overlays/manager
+          images:
+          - name: ghcr.io/kubeflow/trainer/trainer-controller-manager
+            newTag: test
+          EOF
+          kubectl apply --server-side -k artifacts/e2e/manifests
+          kubectl wait deploy/kubeflow-trainer-controller-manager --for=condition=available -n kubeflow-system --timeout 300s
+          kubectl wait pods --for=condition=ready -n kubeflow-system --timeout 300s --all
+          kubectl apply --server-side -f examples/flux/flux-runtime.yaml
+          kubectl get clustertrainingruntime flux-distributed -o yaml
+
+      - name: Run the probe cases
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts/probe
+          echo "the marker lives in the pod's flux-install emptyDir on the node" > artifacts/probe/README.txt
+
+          cat > artifacts/probe/baseline.yaml <<'EOF'
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainJob
+          metadata:
+            name: flux-baseline
+          spec:
+            runtimeRef:
+              name: flux-distributed
+            trainer:
+              numNodes: 2
+              image: ubuntu:22.04
+              command: ["flux", "getattr", "rank"]
+          EOF
+
+          cat > artifacts/probe/no-software-image.yaml <<'EOF'
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainJob
+          metadata:
+            name: flux-no-software-image
+          spec:
+            runtimeRef:
+              name: flux-distributed
+            trainer:
+              numNodes: 1
+              image: ubuntu:22.04
+              command: ["flux", "getattr", "rank"]
+              env:
+                - name: FLUX_VIEW_IMAGE
+                  value: ubuntu:22.04
+          EOF
+
+          wait_for_pod() {
+            ns="$1"
+            for _ in $(seq 1 120); do
+              pod=$(kubectl get pods -n "${ns}" --sort-by=.metadata.name -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+              if [ -n "${pod}" ]; then echo "${pod}"; return 0; fi
+              sleep 5
+            done
+            return 1
+          }
+
+          wait_for_terminal() {
+            pod="$1"; ns="$2"
+            for _ in $(seq 1 180); do
+              phase=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.phase}' 2>/dev/null || echo Unknown)
+              case "${phase}" in
+                Succeeded|Failed) echo "${phase}"; return 0 ;;
+              esac
+              sleep 5
+            done
+            echo "timeout:$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.phase}' 2>/dev/null || echo unknown)"
+            return 0
+          }
+
+          capture() {
+            case_name="$1"; ns="$2"
+            echo "########## CASE ${case_name}"
+            pod=$(wait_for_pod "${ns}") || { echo "no pod appeared in ${ns}"; return 0; }
+            echo "pod: ${pod}"
+            phase=$(wait_for_terminal "${pod}" "${ns}")
+            echo "phase: ${phase}"
+            uid=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.metadata.uid}')
+            echo "uid: ${uid}"
+            echo "--- container statuses"
+            kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.containerStatuses[*]}{.name}{" restartCount="}{.restartCount}{" state="}{.state}{" lastState="}{.lastState}{"\n"}{end}'
+            echo
+            echo "--- init container statuses"
+            kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" state="}{.state}{"\n"}{end}'
+            echo
+            echo "--- flux-operator-complete.txt in the flux-install emptyDir"
+            if docker exec kind-control-plane test -f "/var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/flux-operator-complete.txt"; then
+              echo "marker: present"
+            else
+              echo "marker: absent"
+            fi
+            echo "--- contents of the flux-install emptyDir"
+            docker exec kind-control-plane sh -c "ls -la /var/lib/kubelet/pods/${uid}/volumes/kubernetes.io~empty-dir/flux-install/ 2>&1 || true"
+            echo "--- node container logs (tail)"
+            kubectl logs "${pod}" -n "${ns}" -c node --tail=60 2>&1 || true
+            echo "--- init container logs (tail)"
+            kubectl logs "${pod}" -n "${ns}" -c flux-installer --tail=30 2>&1 || true
+            echo "--- TrainJob status"
+            kubectl get trainjob -n "${ns}" -o yaml 2>&1 | tail -60 || true
+            kubectl get pods -n "${ns}" -o wide || true
+            kubectl get jobs,jobsets -n "${ns}" 2>&1 || true
+            echo "########## END CASE ${case_name}"
+          }
+
+          kubectl create namespace flux-baseline
+          kubectl apply -f artifacts/probe/baseline.yaml -n flux-baseline
+          capture baseline flux-baseline
+
+          kubectl create namespace flux-no-software-image
+          kubectl apply -f artifacts/probe/no-software-image.yaml -n flux-no-software-image
+          capture no-software-image flux-no-software-image
+
+          echo "=== summary ==="
+          kubectl get pods -A | grep flux || true
+
+      - name: Controller logs and events
+        if: always()
+        run: |
+          kubectl logs -n kubeflow-system -l app.kubernetes.io/name=trainer --tail=200 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp 2>&1 | tail -60 || true
+          df -h / || true
+
+      - name: Upload the captured output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-probe-output
+          path: artifacts/probe/
+          retention-days: 7
