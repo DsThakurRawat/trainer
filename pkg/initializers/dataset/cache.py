@@ -28,6 +28,11 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
+# How long to wait for the cache LeaderWorkerSet to report Available before the
+# initializer gives up. The initializer runs as an init container, so waiting
+# without a bound leaves the TrainJob pending with no error to read.
+STARTUP_TIMEOUT_SECONDS = 600
+
 
 def get_namespace() -> str:
     """Get the current namespace from the service account token."""
@@ -308,6 +313,7 @@ class CacheInitializer(utils.DatasetProvider):
 
             # Wait for LeaderWorkerSet to become ready
             # TODO:// refactor to use watch API
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
             while True:
                 try:
                     lws = custom_api.get_namespaced_custom_object(
@@ -327,6 +333,13 @@ class CacheInitializer(utils.DatasetProvider):
                             f"LeaderWorkerSet {lws_body['metadata']['name']} is ready"
                         )
                         break
+
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"LeaderWorkerSet {lws_body['metadata']['name']} "
+                            f"did not become ready within "
+                            f"{STARTUP_TIMEOUT_SECONDS}s"
+                        )
 
                     time.sleep(5)
                 except ApiException as e:

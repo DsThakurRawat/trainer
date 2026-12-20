@@ -405,3 +405,58 @@ def test_download_dataset_stops_when_train_job_lookup_fails():
         mock_core_v1.create_namespaced_service_account.assert_not_called()
         mock_custom_api.create_namespaced_custom_object.assert_not_called()
         mock_core_v1.create_namespaced_service.assert_not_called()
+
+
+def test_download_dataset_gives_up_when_lws_never_becomes_ready():
+    """A cache cluster that never reports Available must not wait forever.
+
+    The initializer runs as the TrainJob's init container, so an unbounded wait
+    leaves the job pending with no error to read. With STARTUP_TIMEOUT_SECONDS
+    at 0 the wait must end in TimeoutError on the first poll that finds the
+    LeaderWorkerSet not ready, instead of polling again.
+    """
+
+    cache_initializer_instance = CacheInitializer()
+
+    config = {
+        "storage_uri": "cache://test_schema/test_table",
+        "train_job_name": "never-ready-job",
+        "cache_image": "test-image:latest",
+        "iam_role": "arn:aws:iam::123456789012:role/test-role",
+        "metadata_loc": "s3://test-bucket/metadata",
+    }
+
+    with patch.object(utils, "get_config_from_env", return_value=config):
+        cache_initializer_instance.load_config()
+
+    with patch(
+        "pkg.initializers.dataset.cache.get_namespace", return_value="test-namespace"
+    ), patch("pkg.initializers.dataset.cache.config"), patch(
+        "pkg.initializers.dataset.cache.client"
+    ) as mock_client, patch(
+        "pkg.initializers.dataset.cache.STARTUP_TIMEOUT_SECONDS", 0
+    ):
+
+        mock_core_v1 = MagicMock()
+        mock_custom_api = MagicMock()
+
+        mock_client.ApiClient.return_value = MagicMock()
+        mock_client.CoreV1Api.return_value = mock_core_v1
+        mock_client.CustomObjectsApi.return_value = mock_custom_api
+
+        mock_training_job = {
+            "apiVersion": "trainer.kubeflow.org/v1alpha1",
+            "kind": "TrainJob",
+            "metadata": {"name": "never-ready-job", "uid": "test-uid"},
+        }
+        # The LeaderWorkerSet exists but never reports the Available condition.
+        mock_lws_not_ready = {"status": {"conditions": []}}
+
+        mock_custom_api.get_namespaced_custom_object.side_effect = (
+            lambda *args, **kwargs: mock_training_job
+            if kwargs.get("plural") == "trainjobs"
+            else mock_lws_not_ready
+        )
+
+        with pytest.raises(TimeoutError, match="did not become ready"):
+            cache_initializer_instance.download_dataset()
